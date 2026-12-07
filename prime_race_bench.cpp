@@ -44,14 +44,14 @@ std::vector<uint64_t> getBasePrimes(uint64_t limit) {
     std::vector<uint64_t> primes;
     for (uint64_t p = 2; p <= limit; ++p) {
         if (is_prime[p]) {
-            if (p >= 23) primes.push_back(p); // 11, 13, 17, 19 Pre-Sieve'e taşındı!
+            if (p >= 23) primes.push_back(p); // 11, 13, 17, 19 Pre-Sieve'de
             for (uint64_t i = p * p; i <= limit; i += p) is_prime[i] = 0;
         }
     }
     return primes;
 }
 
-uint64_t runMod630TurboSieve(uint64_t limit) {
+uint64_t runMod630TurboSieveV3(uint64_t limit) {
     if (limit < 2) return 0;
 
     // 630 + Pre-Sieve taban asalları (2, 3, 5, 7, 11, 13, 17, 19)
@@ -86,9 +86,9 @@ uint64_t runMod630TurboSieve(uint64_t limit) {
         uint64_t max_idx = ((limit - offset) / 630) + 1;
         uint64_t local_count = 0;
 
-        // Bu ray için 11*13*17*19 = 46.189 bitlik (2x periyot = ~11.5 KB) Pre-Sieve şablonu hazırla
-        // Çift periyot tutarak herhangi bir bit kaydırma olmadan doğrudan kelime kopyalaması (memcpy) yaparız!
-        constexpr size_t TEMPLATE_BITS = PRESIEVE_PERIOD * 2 + 128;
+        // Şablonu (PRESIEVE_PERIOD + L1_BITS + 128) bit uzunluğunda tek parça üretiyoruz!
+        // Böylece tek bir segmente kopyalarken HİÇBİR döngü/taşma kontrolüne gerek kalmaz!
+        constexpr size_t TEMPLATE_BITS = PRESIEVE_PERIOD + L1_BITS + 128;
         constexpr size_t TEMPLATE_WORDS = (TEMPLATE_BITS + 63) / 64;
         alignas(64) uint64_t tmpl[TEMPLATE_WORDS];
         for (size_t w = 0; w < TEMPLATE_WORDS; ++w) tmpl[w] = ~0ULL;
@@ -119,26 +119,17 @@ uint64_t runMod630TurboSieve(uint64_t limit) {
             uint64_t seg_len = seg_end - seg_start;
             size_t num_words = (seg_len + 63) / 64;
 
-            // 11, 13, 17, 19 çarpanlarını döngüye sokmadan doğrudan şablondan kopyala!
+            // Tam hizalı, sıfır dallanmalı Pre-Sieve şablon kopyalama
             uint64_t phase_bits = seg_start % PRESIEVE_PERIOD;
-            size_t src_word = phase_bits >> 6;
-            uint32_t bit_shift = phase_bits & 63;
+            size_t sw = phase_bits >> 6;
+            uint32_t bs = phase_bits & 63;
 
-            if (bit_shift == 0) {
-                for (size_t w = 0; w < num_words; ++w) {
-                    bitset[w] = tmpl[src_word];
-                    src_word++;
-                    if (src_word >= (PRESIEVE_PERIOD >> 6)) src_word %= (PRESIEVE_PERIOD >> 6);
-                }
+            if (bs == 0) {
+                std::memcpy(bitset, &tmpl[sw], num_words * sizeof(uint64_t));
             } else {
-                uint32_t rshift = 64 - bit_shift;
-                uint64_t cur_bit = phase_bits;
+                uint32_t rshift = 64 - bs;
                 for (size_t w = 0; w < num_words; ++w) {
-                    size_t sw = cur_bit >> 6;
-                    uint32_t bs = cur_bit & 63;
-                    bitset[w] = (bs == 0) ? tmpl[sw] : ((tmpl[sw] >> bs) | (tmpl[sw + 1] << (64 - bs)));
-                    cur_bit += 64;
-                    if (cur_bit >= PRESIEVE_PERIOD) cur_bit -= PRESIEVE_PERIOD;
+                    bitset[w] = (tmpl[sw + w] >> bs) | (tmpl[sw + w + 1] << rshift);
                 }
             }
 
@@ -188,13 +179,13 @@ int main() {
     const uint64_t LIMIT = 10'000'000'000ULL;
 
     std::cout << "=================================================================\n";
-    std::cout << "  PrimeRace-Bench V2: Mod-630 Pre-Sieve vs Kim Walisch primesieve\n";
+    std::cout << "  PrimeRace-Bench V3: Mod-630 Pre-Sieve vs Kim Walisch primesieve\n";
     std::cout << "=================================================================\n";
     std::cout << "Hedef Aralik   : 1 -> " << LIMIT << " (10 Milyar)\n";
     std::cout << "CPU Cekirdek   : " << omp_get_max_threads() << " Thread\n\n";
 
     auto t1_start = std::chrono::high_resolution_clock::now();
-    uint64_t my_primes = runMod630TurboSieve(LIMIT);
+    uint64_t my_primes = runMod630TurboSieveV3(LIMIT);
     auto t1_end = std::chrono::high_resolution_clock::now();
     double my_ms = std::chrono::duration<double, std::milli>(t1_end - t1_start).count();
 
@@ -204,7 +195,7 @@ int main() {
     double ps_ms = std::chrono::duration<double, std::milli>(t2_end - t2_start).count();
 
     std::cout << std::fixed << std::setprecision(3);
-    std::cout << "[1] Mod-630 V2 Turbo  : " << std::setw(9) << my_ms << " ms | Asal: " << my_primes << "\n";
+    std::cout << "[1] Mod-630 V3 Turbo  : " << std::setw(9) << my_ms << " ms | Asal: " << my_primes << "\n";
     std::cout << "[2] primesieve        : " << std::setw(9) << ps_ms << " ms | Asal: " << ps_primes << "\n\n";
 
     if (my_primes == ps_primes) {
