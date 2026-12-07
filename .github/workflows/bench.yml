@@ -7,6 +7,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Kur ve Yaristir
         run: |
-          sudo apt-get update && sudo apt-get install -y libprimesieve-dev
-          g++ -std=c++20 -O3 -march=native -fopenmp prime_race_bench.cpp -lprimesieve -o bench
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake git
+          git clone --depth 1 https://github.com
+          cd primesieve && cmake . -DBUILD_STATIC_LIBS=ON -DBUILD_SHARED_LIBS=OFF && make -j$(nproc) && sudo make install && cd ..
+          g++ -std=c++20 -O3 -march=native -fopenmp prime_race_bench.cpp -I/usr/local/include /usr/local/lib/libprimesieve.a -o bench
           ./bench
