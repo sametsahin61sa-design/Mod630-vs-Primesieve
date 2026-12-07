@@ -138,7 +138,7 @@ int main() {
     double my_ms = std::chrono::duration<double, std::milli>(t1_end - t1_start).count();
 
     auto t2_start = std::chrono::high_resolution_clock::now();
-    uint64_t ps_primes = primesieve::count_primes(LIMIT);
+    uint64_t ps_primes = primesieve::count_primes(0, LIMIT);
     auto t2_end = std::chrono::high_resolution_clock::now();
     double ps_ms = std::chrono::duration<double, std::milli>(t2_end - t2_start).count();
 
