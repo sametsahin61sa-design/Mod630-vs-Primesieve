@@ -15,7 +15,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake
-          cd primesieve && cmake . -DBUILD_STATIC_LIBS=ON -DBUILD_SHARED_LIBS=OFF && make -j$(nproc) && sudo make install && cd ..
-          g++ -std=c++20 -O3 -march=native -fopenmp my_code/prime_race_bench.cpp -I/usr/local/include /usr/local/lib/libprimesieve.a -o bench
+          cd primesieve && cmake . -DBUILD_STATIC_LIBS=ON -DBUILD_SHARED_LIBS=OFF && make -j$(nproc) && cd ..
+          g++ -std=c++20 -O3 -march=native -fopenmp my_code/prime_race_bench.cpp -Iprimesieve/include primesieve/libprimesieve.a -lpthread -o bench
           ./bench
-
