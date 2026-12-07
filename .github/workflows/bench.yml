@@ -5,13 +5,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: my_code
+      - uses: actions/checkout@v4
+        with:
+          repository: kimwalisch/primesieve
+          path: primesieve
       - name: Kur ve Yaristir
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake git
-          REPO_USER="kimwalisch"
-          REPO_NAME="primesieve"
-          git clone --depth 1 "https://github.com{REPO_USER}/${REPO_NAME}.git"
+          sudo apt-get install -y build-essential cmake
           cd primesieve && cmake . -DBUILD_STATIC_LIBS=ON -DBUILD_SHARED_LIBS=OFF && make -j$(nproc) && sudo make install && cd ..
-          g++ -std=c++20 -O3 -march=native -fopenmp prime_race_bench.cpp -I/usr/local/include /usr/local/lib/libprimesieve.a -o bench
+          g++ -std=c++20 -O3 -march=native -fopenmp my_code/prime_race_bench.cpp -I/usr/local/include /usr/local/lib/libprimesieve.a -o bench
           ./bench
+
