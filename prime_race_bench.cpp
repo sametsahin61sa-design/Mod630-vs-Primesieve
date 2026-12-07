@@ -10,12 +10,15 @@
 #include <omp.h>
 #include <primesieve.hpp>
 
-// L1 Önbellek Segment Boyutu: 32 KB (262.144 bit)
-constexpr size_t L1_BYTES = 32768;
+// Modern AVX-512 Sunucu L1/L2 Önbellek Segmenti: 64 KB (524.288 bit)
+constexpr size_t L1_BYTES = 65536;
 constexpr size_t L1_BITS  = L1_BYTES * 8;
 
-// Pre-Sieve Çarpanları: 11 * 13 * 17 * 19 = 46.189 bit
-constexpr uint64_t PRESIEVE_PERIOD = 11ULL * 13ULL * 17ULL * 19ULL;
+// Genişletilmiş Pre-Sieve: 11 * 13 * 17 * 19 * 23 = 1.062.347 bit (~132 KB L2 Cache dostu)
+constexpr uint64_t PRESIEVE_PERIOD = 11ULL * 13ULL * 17ULL * 19ULL * 23ULL;
+
+// Küçük ve Büyük Asal Eşiği (Segment içi tek vuruş sınırından küçük olanlar)
+constexpr uint64_t SMALL_PRIME_LIMIT = 32768;
 
 uint64_t modInverse(uint64_t a, uint64_t m) {
     int64_t m0 = m, t, q;
@@ -44,37 +47,51 @@ std::vector<uint64_t> getBasePrimes(uint64_t limit) {
     std::vector<uint64_t> primes;
     for (uint64_t p = 2; p <= limit; ++p) {
         if (is_prime[p]) {
-            if (p >= 23) primes.push_back(p); // 11, 13, 17, 19 Pre-Sieve'de
+            if (p >= 29) primes.push_back(p); // 11..23 arası Pre-Sieve şablonunda!
             for (uint64_t i = p * p; i <= limit; i += p) is_prime[i] = 0;
         }
     }
     return primes;
 }
 
-uint64_t runMod630TurboSieveV3(uint64_t limit) {
+struct BucketItem {
+    uint32_t rel_idx;
+    uint32_t prime;
+};
+
+uint64_t runMod630TurboSieveV4(uint64_t limit) {
     if (limit < 2) return 0;
 
-    // 630 + Pre-Sieve taban asalları (2, 3, 5, 7, 11, 13, 17, 19)
     uint64_t base_count = 0;
-    const uint64_t small_bases[] = {2, 3, 5, 7, 11, 13, 17, 19};
+    const uint64_t small_bases[] = {2, 3, 5, 7, 11, 13, 17, 19, 23};
     for (uint64_t sp : small_bases) {
         if (limit >= sp) base_count++;
     }
 
     const std::vector<uint64_t> rays = generateMod630Rays();
     uint64_t sqrt_lim = static_cast<uint64_t>(std::sqrt(limit)) + 1;
-    std::vector<uint64_t> primes = getBasePrimes(sqrt_lim);
-    size_t num_primes = primes.size();
+    std::vector<uint64_t> all_primes = getBasePrimes(sqrt_lim);
 
-    std::vector<uint64_t> inv630(num_primes);
-    for (size_t j = 0; j < num_primes; ++j) {
-        inv630[j] = modInverse(630 % primes[j], primes[j]);
+    // Asalları Küçük (sık vuran) ve Büyük (seyrek vuran - Bucket) olarak ikiye ayır
+    std::vector<uint64_t> small_primes, large_primes;
+    for (uint64_t p : all_primes) {
+        if (p <= SMALL_PRIME_LIMIT) small_primes.push_back(p);
+        else large_primes.push_back(p);
     }
 
-    const uint64_t inv630_11 = modInverse(630 % 11, 11);
-    const uint64_t inv630_13 = modInverse(630 % 13, 13);
-    const uint64_t inv630_17 = modInverse(630 % 17, 17);
-    const uint64_t inv630_19 = modInverse(630 % 19, 19);
+    std::vector<uint64_t> inv_small(small_primes.size());
+    for (size_t j = 0; j < small_primes.size(); ++j)
+        inv_small[j] = modInverse(630 % small_primes[j], small_primes[j]);
+
+    std::vector<uint64_t> inv_large(large_primes.size());
+    for (size_t j = 0; j < large_primes.size(); ++j)
+        inv_large[j] = modInverse(630 % large_primes[j], large_primes[j]);
+
+    const uint64_t inv11 = modInverse(630 % 11, 11);
+    const uint64_t inv13 = modInverse(630 % 13, 13);
+    const uint64_t inv17 = modInverse(630 % 17, 17);
+    const uint64_t inv19 = modInverse(630 % 19, 19);
+    const uint64_t inv23 = modInverse(630 % 23, 23);
 
     uint64_t ray_primes_found = 0;
 
@@ -84,14 +101,13 @@ uint64_t runMod630TurboSieveV3(uint64_t limit) {
         if (offset > limit) continue;
 
         uint64_t max_idx = ((limit - offset) / 630) + 1;
+        uint64_t num_segments = (max_idx + L1_BITS - 1) / L1_BITS;
         uint64_t local_count = 0;
 
-        // Şablonu (PRESIEVE_PERIOD + L1_BITS + 128) bit uzunluğunda tek parça üretiyoruz!
-        // Böylece tek bir segmente kopyalarken HİÇBİR döngü/taşma kontrolüne gerek kalmaz!
+        // 1. Pre-Sieve Şablonu (11*13*17*19*23 + L1_BITS)
         constexpr size_t TEMPLATE_BITS = PRESIEVE_PERIOD + L1_BITS + 128;
         constexpr size_t TEMPLATE_WORDS = (TEMPLATE_BITS + 63) / 64;
-        alignas(64) uint64_t tmpl[TEMPLATE_WORDS];
-        for (size_t w = 0; w < TEMPLATE_WORDS; ++w) tmpl[w] = ~0ULL;
+        std::vector<uint64_t> tmpl(TEMPLATE_WORDS, ~0ULL);
 
         auto mark_presieve = [&](uint64_t p, uint64_t inv) {
             uint64_t start = (((p - (offset % p)) % p) * inv) % p;
@@ -99,27 +115,43 @@ uint64_t runMod630TurboSieveV3(uint64_t limit) {
                 tmpl[idx >> 6] &= ~(1ULL << (idx & 63));
             }
         };
-        mark_presieve(11, inv630_11);
-        mark_presieve(13, inv630_13);
-        mark_presieve(17, inv630_17);
-        mark_presieve(19, inv630_19);
+        mark_presieve(11, inv11);
+        mark_presieve(13, inv13);
+        mark_presieve(17, inv17);
+        mark_presieve(19, inv19);
+        mark_presieve(23, inv23);
 
-        alignas(64) uint64_t bitset[L1_BYTES / 8];
-        std::vector<uint64_t> next_idx(num_primes);
-        for (size_t j = 0; j < num_primes; ++j) {
-            uint64_t p = primes[j];
-            uint64_t rem = (p - (offset % p)) % p;
-            uint64_t start = (rem * inv630[j]) % p;
+        // 2. Küçük Asalların Başlangıç İndeksleri
+        std::vector<uint64_t> next_small(small_primes.size());
+        for (size_t j = 0; j < small_primes.size(); ++j) {
+            uint64_t p = small_primes[j];
+            uint64_t start = (((p - (offset % p)) % p) * inv_small[j]) % p;
             if (offset + 630 * start == p) start += p;
-            next_idx[j] = start;
+            next_small[j] = start;
         }
 
-        for (uint64_t seg_start = 0; seg_start < max_idx; seg_start += L1_BITS) {
+        // 3. Büyük Asalları Segment Kovalarına (Buckets) Dağıt
+        std::vector<std::vector<BucketItem>> buckets(num_segments);
+        for (size_t j = 0; j < large_primes.size(); ++j) {
+            uint64_t p = large_primes[j];
+            uint64_t idx = (((p - (offset % p)) % p) * inv_large[j]) % p;
+            if (offset + 630 * idx == p) idx += p;
+            if (idx < max_idx) {
+                uint64_t seg_id = idx / L1_BITS;
+                buckets[seg_id].push_back({static_cast<uint32_t>(idx - seg_id * L1_BITS), static_cast<uint32_t>(p)});
+            }
+        }
+
+        alignas(64) uint64_t bitset[L1_BYTES / 8];
+
+        // 4. L1/L2 Segment Tarama Döngüsü
+        for (uint64_t seg_id = 0; seg_id < num_segments; ++seg_id) {
+            uint64_t seg_start = seg_id * L1_BITS;
             uint64_t seg_end = std::min(seg_start + L1_BITS, max_idx);
             uint64_t seg_len = seg_end - seg_start;
             size_t num_words = (seg_len + 63) / 64;
 
-            // Tam hizalı, sıfır dallanmalı Pre-Sieve şablon kopyalama
+            // Pre-Sieve kopyalama (11, 13, 17, 19, 23 tek hamlede elenir)
             uint64_t phase_bits = seg_start % PRESIEVE_PERIOD;
             size_t sw = phase_bits >> 6;
             uint32_t bs = phase_bits & 63;
@@ -133,18 +165,13 @@ uint64_t runMod630TurboSieveV3(uint64_t limit) {
                 }
             }
 
-            if (offset == 1 && seg_start == 0) {
-                bitset[0] &= ~1ULL;
-            }
+            if (offset == 1 && seg_start == 0) bitset[0] &= ~1ULL;
+            if (seg_len % 64 != 0) bitset[num_words - 1] &= ((1ULL << (seg_len % 64)) - 1);
 
-            if (seg_len % 64 != 0) {
-                bitset[num_words - 1] &= ((1ULL << (seg_len % 64)) - 1);
-            }
-
-            // 4x Unrolled (Döngü Açmalı) Hızlı Eleme
-            for (size_t j = 0; j < num_primes; ++j) {
-                uint64_t p = primes[j];
-                uint64_t idx = next_idx[j];
+            // Sadece Küçük Asallar (4x Unrolled)
+            for (size_t j = 0; j < small_primes.size(); ++j) {
+                uint64_t p = small_primes[j];
+                uint64_t idx = next_small[j];
                 uint64_t p4 = p * 4;
                 while (idx + p4 <= seg_end) {
                     uint64_t r0 = idx - seg_start;
@@ -162,8 +189,25 @@ uint64_t runMod630TurboSieveV3(uint64_t limit) {
                     bitset[rel >> 6] &= ~(1ULL << (rel & 63));
                     idx += p;
                 }
-                next_idx[j] = idx;
+                next_small[j] = idx;
             }
+
+            // Bu segmente düşen Büyük Asalları kovadan (Bucket) erit ve sonraki kovaya aktar
+            for (const auto& item : buckets[seg_id]) {
+                uint64_t rel = item.rel_idx;
+                uint64_t p = item.prime;
+                while (rel < seg_len) {
+                    bitset[rel >> 6] &= ~(1ULL << (rel & 63));
+                    rel += p;
+                }
+                uint64_t next_abs = seg_start + rel;
+                if (next_abs < max_idx) {
+                    uint64_t next_seg = next_abs / L1_BITS;
+                    buckets[next_seg].push_back({static_cast<uint32_t>(next_abs - next_seg * L1_BITS), static_cast<uint32_t>(p)});
+                }
+            }
+            // İşlenen kovanın belleğini geri ver
+            std::vector<BucketItem>().swap(buckets[seg_id]);
 
             for (size_t w = 0; w < num_words; ++w) {
                 local_count += std::popcount(bitset[w]);
@@ -179,13 +223,13 @@ int main() {
     const uint64_t LIMIT = 10'000'000'000ULL;
 
     std::cout << "=================================================================\n";
-    std::cout << "  PrimeRace-Bench V3: Mod-630 Pre-Sieve vs Kim Walisch primesieve\n";
+    std::cout << "  PrimeRace-Bench V4: Mod-630 Bucket+PreSieve vs primesieve\n";
     std::cout << "=================================================================\n";
     std::cout << "Hedef Aralik   : 1 -> " << LIMIT << " (10 Milyar)\n";
     std::cout << "CPU Cekirdek   : " << omp_get_max_threads() << " Thread\n\n";
 
     auto t1_start = std::chrono::high_resolution_clock::now();
-    uint64_t my_primes = runMod630TurboSieveV3(LIMIT);
+    uint64_t my_primes = runMod630TurboSieveV4(LIMIT);
     auto t1_end = std::chrono::high_resolution_clock::now();
     double my_ms = std::chrono::duration<double, std::milli>(t1_end - t1_start).count();
 
@@ -195,7 +239,7 @@ int main() {
     double ps_ms = std::chrono::duration<double, std::milli>(t2_end - t2_start).count();
 
     std::cout << std::fixed << std::setprecision(3);
-    std::cout << "[1] Mod-630 V3 Turbo  : " << std::setw(9) << my_ms << " ms | Asal: " << my_primes << "\n";
+    std::cout << "[1] Mod-630 V4 Bucket : " << std::setw(9) << my_ms << " ms | Asal: " << my_primes << "\n";
     std::cout << "[2] primesieve        : " << std::setw(9) << ps_ms << " ms | Asal: " << ps_primes << "\n\n";
 
     if (my_primes == ps_primes) {
